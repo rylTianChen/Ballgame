@@ -12,6 +12,7 @@
 **HTML Edition**
  - This edition is translated by Doubao(AI) based on my C++ codes.
  - You can play `ballgame.html`, which is designed for both mobile devices and computers.
+ - Use Microsoft Edge to open `ballgame.html`.
  ![HTML Edition](screenshots/HTML_Edition.jpg)
 
 **Instructions**

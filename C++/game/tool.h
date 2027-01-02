@@ -15,7 +15,44 @@ void gotoxy(int x, int y) {
     COORD pos = { (SHORT)x, (SHORT)y };
     SetConsoleCursorPosition(GetStdHandle(STD_OUTPUT_HANDLE), pos);
 }
+
+// 控制台是否在前台
+// GetAsyncKeyState 读的是"全局"按键状态：控制台被别的窗口盖住时，
+// 你在别的程序里按方向键，游戏照样会响应。这里读控制台自己的焦点事件
+// （FOCUS_EVENT）判断前后台，不在前台就直接视为"没按键"。
+bool console_in_foreground(){
+	static bool inited = false;
+	static bool focused = true;            // 启动时先当作在前台
+	HANDLE hIn = GetStdHandle(STD_INPUT_HANDLE);
+	if(hIn == INVALID_HANDLE_VALUE) return focused;
+
+	if(!inited){                           // 打开窗口事件，才会收到 FOCUS_EVENT
+		inited = true;
+		DWORD mode = 0;
+		if(GetConsoleMode(hIn, &mode))
+			SetConsoleMode(hIn, mode | ENABLE_WINDOW_INPUT);
+	}
+
+	DWORD cnt = 0;
+	if(!GetNumberOfConsoleInputEvents(hIn, &cnt) || cnt == 0) return focused;
+
+	INPUT_RECORD rec[32];                  // 队列里的记录只用来取焦点，读完即丢
+	DWORD got = 0;
+	while(cnt > 0){
+		DWORD want = (cnt > 32) ? 32 : cnt;
+		if(!ReadConsoleInput(hIn, rec, want, &got)) break;
+		for(DWORD i = 0; i < got; i++){
+			if(rec[i].EventType == FOCUS_EVENT){
+				focused = (rec[i].Event.FocusEvent.bSetFocus != 0);
+			}
+		}
+		cnt = (cnt > got) ? (cnt - got) : 0;
+	}
+	return focused;
+}
+
 bool KEY_DOWN(auto vk){
+	if(!console_in_foreground()) return false;   // 不在前台：不算按下
 	return (GetAsyncKeyState(vk) & 0x8000) ? true : false;
 } 
 
@@ -54,3 +91,4 @@ void write_highest_score(){
 }
 
 #endif // TOOL_H
+
