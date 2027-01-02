@@ -19,7 +19,7 @@
   - As I did not make an English Edition, you can check the English instructions below.
   - Help screen (press I):
     ```txt
-    ===== Ballgame 4.0.0 =====
+    ===== Ballgame 4.0.1 =====
 
     [ENTITIES]
       o  ball    +5 pts, miss = over
