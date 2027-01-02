@@ -1,0 +1,967 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<meta name="theme-color" content="#000000">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black">
+<title>Ballgame 4.0.1</title>
+<style>
+  html, body {
+    margin: 0; padding: 0; height: 100%;
+    background: #000; color: #e8e8e8;
+    overflow: hidden; overscroll-behavior: none;
+    -webkit-text-size-adjust: 100%;
+    -webkit-tap-highlight-color: transparent;
+    font-family: "DejaVu Sans Mono", "Noto Sans Mono", "Liberation Mono", "Courier New", monospace;
+  }
+  #app {
+    display: flex; flex-direction: column;
+    height: 100%; height: 100dvh;
+  }
+  /* ---------- 屏幕：一整块 <pre>，保持原版的字符像素风 ---------- */
+  #screenBox {
+    flex: 1 1 auto; min-height: 0;
+    display: flex; align-items: center; justify-content: center;
+    padding: 4px 2px; overflow: hidden;
+  }
+  #screen {
+    margin: 0; padding: 0;
+    white-space: pre;
+    line-height: 1.2;   /* 兜底值，实际由 fitFont() 按 2 倍字符宽写入 */
+    letter-spacing: 0;
+    font-kerning: none; font-variant-ligatures: none;
+    font-size: 16px;
+    color: #e8e8e8;
+    background: transparent;
+    user-select: none; -webkit-user-select: none;
+  }
+  /* ---------- 按键区 ---------- */
+  #pad {
+    flex: 0 0 auto;
+    display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px;
+    padding: 6px 6px calc(6px + env(safe-area-inset-bottom));
+    background: #000;
+    border-top: 1px solid #2a2a2a;
+  }
+  #pad button {
+    appearance: none; -webkit-appearance: none;
+    margin: 0; padding: 0;
+    border: 1px solid #555; border-radius: 0;   /* 直角，保持像素感 */
+    background: #101010; color: #d8d8d8;
+    font-family: inherit; font-size: 13px; line-height: 1.1;
+    touch-action: none;
+    user-select: none; -webkit-user-select: none;
+    -webkit-touch-callout: none;
+  }
+  #pad button.on, #pad button:active {
+    background: #d8d8d8; color: #000; border-color: #d8d8d8;
+  }
+  #pad .dir { grid-column: span 2; height: 76px; font-size: 30px; }
+  #pad .fn  { height: 52px; }
+
+  /* ---------- 横屏：按键挪到右侧竖栏，把高度让给场地 ---------- */
+  @media (orientation: landscape) and (max-height: 520px) {
+    #app { flex-direction: row; }
+    #screenBox { padding: 2px; }
+    #pad {
+      width: 138px; flex: 0 0 138px;
+      grid-template-columns: repeat(2, 1fr);
+      border-top: 0; border-left: 1px solid #2a2a2a;
+      align-content: end;
+      padding: 6px calc(6px + env(safe-area-inset-right)) calc(6px + env(safe-area-inset-bottom)) 6px;
+    }
+    #pad .dir { grid-column: span 2; height: 60px; font-size: 26px; }
+    #pad .fn  { grid-column: span 1; height: 44px; font-size: 11px; }
+  }
+</style>
+</head>
+<body>
+<div id="app">
+  <div id="screenBox"><pre id="screen"></pre></div>
+  <div id="pad">
+    <button class="dir" data-key="LEFT"  aria-label="左移">←</button>
+    <button class="dir" data-key="RIGHT" aria-label="右移">→</button>
+    <button class="fn"  data-key="SPACE">空格<br>开始/暂停</button>
+    <button class="fn"  data-key="I">I<br>说明</button>
+    <button class="fn"  data-key="K">K<br>返回</button>
+    <button class="fn"  data-key="ESC">ESC<br>退出</button>
+  </div>
+</div>
+<script>
+'use strict';
+
+/* ===========================================================================
+   Ballgame 4.0.1 —— 单文件 HTML 版
+   引擎逐函数移植自 C++（ballgame.cpp），玩法、数值、计时完全一致：
+   固定 25ms 逻辑步长（40 步/秒），实体池 10 个，难度随分数在 20 分一档提升，
+   100 分一次 boss 战，最高分同样用 BGHS 魔数 + 0x5A3C9E17 异或后存本地。
+   画面仍是 35×25 的纯字符场地，靠 <pre> + 等宽字体还原原来的像素字符风。
+   ========================================================================= */
+
+/* ===================== 1. 常量 ===================== */
+const IMG_W = 35, IMG_H = 25, FLUSH_SPAN = 25, MAX_ENTITY_NUM = 10;
+const NONE_TYPE = -10, BALL_TYPE = 101, BOMB_TYPE = 102, COIN_TYPE = 103, LONG_TYPE = 104, BOSS_TYPE = 105;
+const VERSION = 'Ballgame 4.0.1';
+
+const MIN_MOVE_TIME_SPAN = 50, MIN_SUMMON_TIME_SPAN = 400;
+const BOSS_WAR_SPAN = 100, MAX_BOWL_WIDTH = 9;
+const BALL_SCORE = 5, COIN_SCORE = 10;
+const CRYPTO_KEY = 0x5A3C9E17;
+const SAVE_KEY = 'ballgame_highscore';
+
+/* ===================== 2. 全局状态 ===================== */
+let entity_cnt = 0, entity_list_pos = 0;
+
+let BALL_SUMMON_TIME_SPAN = 2000, time_no_ball_summon = 0;
+let BALL_MOVE_TIME_SPAN = 200, time_no_ball_move = 0;
+
+let COIN_SUMMON_TIME_SPAN = 2000, COIN_SUMMON_PROBABILITY = 10, time_no_coin_summon = 0;
+let COIN_MOVE_TIME_SPAN = 200, time_no_coin_move = 0;
+
+let BOMB_SUMMON_TIME_SPAN = 2000, BOMB_SUMMON_PROBABILITY = 5, time_no_bomb_summon = 0;
+let BOMB_MOVE_TIME_SPAN = 100, time_no_bomb_move = 0;
+
+let LONG_SUMMON_TIME_SPAN = 2000, LONG_SUMMON_PROBABILITY = 15, time_no_long_summon = 0;
+let LONG_MOVE_TIME_SPAN = 200, time_no_long_move = 0;
+
+let BOSS_MOVE_TIME_SPAN = 400, time_no_boss_move = 0;
+let BOSS_SAFETY_HEIGHT = 5, BOSS_TELEPORT_PROBABILITY = 2;
+
+let BOWL_WIDTH = 3, bowl_centre_pos = IMG_W >> 1, BOWL_MOVE_TIME_SPAN = 50, time_no_bowl_move = 0;
+
+// 连点滑行：同方向连点两下，碗自行滑行一小段。
+// 网页里按钮支持"按住不放"，手感已经和桌面端一致，所以默认关掉；
+// 想要更快的横移可以改成 true。
+const ENABLE_TAP_GLIDE = false, TAP_GLIDE_WINDOW = 300, TAP_GLIDE_TIME = 130;
+let g_tap_dir = 0, g_tap_time = 0, g_glide_dir = 0, g_glide_until = 0;
+let pending_dir = 0;   // 已确认方向、还没落到栅格上的那一步
+
+let game_started = false, game_paused = false, game_over = false;
+let first_play = true, help_open = false;
+let score = 0, level = 0, boss_active = false, boss_war_level = 0;
+let highest_score = 0;
+
+const nowMs = () => performance.now();
+const rndInt = n => Math.floor(Math.random() * n);
+
+/* ===================== 3. 实体池 ===================== */
+const entities = [];
+for (let i = 0; i < MAX_ENTITY_NUM + 10; i++) {
+  entities.push({ type: NONE_TYPE, x: 0, y: 0, is_alive: false });
+}
+
+function try_summon(e) {
+  if (entity_cnt >= MAX_ENTITY_NUM) return false;
+
+  while (entities[entity_list_pos].is_alive) {
+    entity_list_pos++;
+    if (entity_list_pos > MAX_ENTITY_NUM) entity_list_pos = 1;
+  }
+
+  const slot = entities[entity_list_pos];
+  slot.type = e.type;
+  slot.x = e.x;
+  slot.y = e.y;
+  slot.is_alive = true;
+  entity_cnt++;
+  return true;
+}
+
+function clear_entities() {
+  entity_cnt = 0;
+  entity_list_pos = 1;
+  for (const e of entities) {
+    e.x = e.y = 0;
+    e.is_alive = false;
+    e.type = NONE_TYPE;
+  }
+}
+
+// 与原版 make_* 一致：横坐标缺省时随机落在 1..IMG_W
+function randX() {
+  let x = rndInt(IMG_W);
+  if (x === 0) x = IMG_W;
+  return x;
+}
+
+/* ===================== 4. 球 ===================== */
+function init_ball_value() {
+  time_no_ball_summon = 0;
+  time_no_ball_move = 0;
+  BALL_MOVE_TIME_SPAN = 200;
+  BALL_SUMMON_TIME_SPAN = 2000;
+}
+
+function make_ball(x) {
+  return {
+    type: BALL_TYPE,
+    x: x > 0 ? x : randX(),
+    y: 0,
+    is_alive: true
+  };
+}
+
+function summon_ball(do_summon, summon_x) {
+  if (summon_x === undefined) summon_x = -1;
+  let ball_summoned = false;
+
+  time_no_ball_summon += FLUSH_SPAN;
+  if (time_no_ball_summon >= BALL_SUMMON_TIME_SPAN) {
+    if (do_summon) ball_summoned = try_summon(make_ball(summon_x));
+    time_no_ball_summon = 0;
+  }
+  return ball_summoned;
+}
+
+function move_ball() {
+  let end_game = false;
+  time_no_ball_move += FLUSH_SPAN;
+  if (time_no_ball_move >= BALL_MOVE_TIME_SPAN) {
+    time_no_ball_move = 0;
+    for (const ball of entities) {
+      if (!ball.is_alive || ball.type !== BALL_TYPE) continue;
+      ball.y++;
+      const x = ball.x;
+      const half = Math.floor(BOWL_WIDTH / 2);
+      if (ball.y === IMG_H) {
+        if (x >= bowl_centre_pos - half && x <= bowl_centre_pos + half) {
+          score += BALL_SCORE;
+          ball.is_alive = false;
+          entity_cnt--;
+        }
+      }
+      if (ball.y > IMG_H) {
+        ball.is_alive = false;
+        entity_cnt--;
+        end_game = true;      // 漏接，本局结束
+      }
+    }
+  }
+  return end_game;
+}
+
+/* ===================== 5. 金币 ===================== */
+function init_coin_value() {
+  time_no_coin_summon = 0;
+  time_no_coin_move = 0;
+  COIN_MOVE_TIME_SPAN = 200;
+  COIN_SUMMON_TIME_SPAN = 2000;
+  COIN_SUMMON_PROBABILITY = 10;
+}
+
+function make_coin(x) {
+  return {
+    type: COIN_TYPE,
+    x: x > 0 ? x : randX(),
+    y: 0,
+    is_alive: true
+  };
+}
+
+function summon_coin(do_summon, summon_x) {
+  if (summon_x === undefined) summon_x = -1;
+  let coin_summoned = false;
+
+  time_no_coin_summon += FLUSH_SPAN;
+  if (time_no_coin_summon >= COIN_SUMMON_TIME_SPAN) {
+    const do_coin_summon = rndInt(COIN_SUMMON_PROBABILITY) === 0;
+    if (do_summon && do_coin_summon) coin_summoned = try_summon(make_coin(summon_x));
+    else coin_summoned = false;
+    time_no_coin_summon = 0;
+  }
+  return coin_summoned;
+}
+
+function move_coin() {
+  time_no_coin_move += FLUSH_SPAN;
+  if (time_no_coin_move >= COIN_MOVE_TIME_SPAN) {
+    time_no_coin_move = 0;
+    for (const coin of entities) {
+      if (!coin.is_alive || coin.type !== COIN_TYPE) continue;
+      coin.y++;
+      const x = coin.x;
+      const half = Math.floor(BOWL_WIDTH / 2);
+      if (coin.y === IMG_H) {
+        if (x >= bowl_centre_pos - half && x <= bowl_centre_pos + half) {
+          score += COIN_SCORE;
+          coin.is_alive = false;
+          entity_cnt--;
+        }
+      }
+      if (coin.y > IMG_H) {
+        coin.is_alive = false;
+        entity_cnt--;
+      }
+    }
+  }
+  return false;   // 不会停止游戏
+}
+
+/* ===================== 6. 炸弹 ===================== */
+function init_bomb_value() {
+  time_no_bomb_summon = 0;
+  time_no_bomb_move = 0;
+  BOMB_MOVE_TIME_SPAN = 100;
+  BOMB_SUMMON_TIME_SPAN = 2000;
+  BOMB_SUMMON_PROBABILITY = 5;
+}
+
+function make_bomb(x, y) {
+  return {
+    type: BOMB_TYPE,
+    x: x > 0 ? x : randX(),
+    y: y > 0 ? y : 0,
+    is_alive: true
+  };
+}
+
+function summon_bomb(do_summon, summon_x, summon_y) {
+  if (summon_x === undefined) summon_x = -1;
+  if (summon_y === undefined) summon_y = -1;
+  let bomb_summoned = false;
+
+  if (!boss_active) {
+    time_no_bomb_summon += FLUSH_SPAN;
+    if (time_no_bomb_summon >= BOMB_SUMMON_TIME_SPAN) {
+      const do_bomb_summon = rndInt(BOMB_SUMMON_PROBABILITY) === 0;
+      if (do_bomb_summon && do_summon) bomb_summoned = try_summon(make_bomb(summon_x, summon_y));
+      else bomb_summoned = false;
+      time_no_bomb_summon = 0;
+    }
+  } else {
+    const do_bomb_summon = rndInt(BOMB_SUMMON_PROBABILITY) === 0;
+    if (do_bomb_summon && do_summon) bomb_summoned = try_summon(make_bomb(summon_x, summon_y));
+    else bomb_summoned = false;
+  }
+  return bomb_summoned;
+}
+
+function move_bomb() {
+  let end_game = false;
+  time_no_bomb_move += FLUSH_SPAN;
+  if (time_no_bomb_move >= BOMB_MOVE_TIME_SPAN) {
+    time_no_bomb_move = 0;
+    for (const bomb of entities) {
+      if (!bomb.is_alive || bomb.type !== BOMB_TYPE) continue;
+      bomb.y++;
+      const x = bomb.x;
+      const half = Math.floor(BOWL_WIDTH / 2);
+      if (bomb.y === IMG_H) {
+        if (x >= bowl_centre_pos - half && x <= bowl_centre_pos + half) {
+          end_game = true;   // 接到炸弹，本局结束
+          bomb.is_alive = false;
+          entity_cnt--;
+        }
+      }
+      if (bomb.y > IMG_H) {
+        bomb.is_alive = false;
+        entity_cnt--;
+      }
+    }
+  }
+  return end_game;
+}
+
+/* ===================== 7. 加长器 ===================== */
+function init_long_value() {
+  time_no_long_summon = 0;
+  time_no_long_move = 0;
+  LONG_MOVE_TIME_SPAN = 200;
+  LONG_SUMMON_TIME_SPAN = 2000;
+  LONG_SUMMON_PROBABILITY = 15;
+}
+
+function make_long(x) {
+  return {
+    type: LONG_TYPE,
+    x: x > 0 ? x : randX(),
+    y: 0,
+    is_alive: true
+  };
+}
+
+function summon_long(do_summon, summon_x) {
+  if (summon_x === undefined) summon_x = -1;
+  let long_summoned = false;
+
+  time_no_long_summon += FLUSH_SPAN;
+  if (time_no_long_summon >= LONG_SUMMON_TIME_SPAN) {
+    time_no_long_summon = 0;
+    const do_long_summon = rndInt(LONG_SUMMON_PROBABILITY) === 0;
+    if (do_summon && do_long_summon) long_summoned = try_summon(make_long(summon_x));
+    else long_summoned = false;
+  }
+  return long_summoned;
+}
+
+function move_long() {
+  time_no_long_move += FLUSH_SPAN;
+  if (time_no_long_move >= LONG_MOVE_TIME_SPAN) {
+    time_no_long_move = 0;
+    for (const longer of entities) {
+      if (!longer.is_alive || longer.type !== LONG_TYPE) continue;
+      longer.y++;
+      const x = longer.x;
+      const half = Math.floor(BOWL_WIDTH / 2);
+      if (longer.y === IMG_H) {
+        if (x >= bowl_centre_pos - half && x <= bowl_centre_pos + half) {
+          add_bowl_width();
+          longer.is_alive = false;
+          entity_cnt--;
+        }
+      }
+      if (longer.y > IMG_H) {
+        longer.is_alive = false;
+        entity_cnt--;
+      }
+    }
+  }
+  return false;   // 不会停止游戏
+}
+
+/* ===================== 8. boss ===================== */
+function make_boss(x) {
+  return {
+    type: BOSS_TYPE,
+    x: x > 0 ? x : randX(),
+    y: 0,
+    is_alive: true
+  };
+}
+
+function summon_boss(do_summon, summon_x) {
+  if (summon_x === undefined) summon_x = -1;
+  return try_summon(make_boss(summon_x));
+}
+
+function move_boss() {
+  time_no_boss_move += FLUSH_SPAN;
+  if (time_no_boss_move >= BOSS_MOVE_TIME_SPAN) {
+    time_no_boss_move = 0;
+    for (const boss of entities) {
+      if (boss.type !== BOSS_TYPE) continue;
+      boss.y++;
+      if (boss.y > IMG_H) {
+        boss.is_alive = false;
+        entity_cnt--;
+        end_boss_war();
+      }
+      if (boss.y + BOSS_SAFETY_HEIGHT <= IMG_H) {
+        if (rndInt(BOSS_TELEPORT_PROBABILITY) === 0) boss.x = randX();   // 瞬移
+        for (let i = 0; i < BOMB_SUMMON_PROBABILITY * 4; i++) {
+          summon_bomb(true, boss.x, boss.y);                              // 丢炸弹
+        }
+      }
+    }
+  }
+}
+
+/* ===================== 9. 碗 ===================== */
+function init_bowl_value() {
+  BOWL_WIDTH = 3;
+  bowl_centre_pos = IMG_W >> 1;
+  time_no_bowl_move = 0;
+  BOWL_MOVE_TIME_SPAN = 50;
+  g_tap_dir = 0;
+  g_tap_time = 0;
+  g_glide_dir = 0;
+  g_glide_until = 0;
+  pending_dir = 0;
+}
+
+function move_bowl() {
+  // 1) 输入采样：每 25ms 采一次，连点计时不受 50ms 移动节拍影响，触屏更跟手
+  //    锁存必须在采样后无条件清掉：左右同时按下时 dir 为 0，若按旧写法只在
+  //    dir != 0 时消费，两个锁存会一直挂着，方向键从此彻底失灵（只有空格
+  //    暂停再继续能清掉），所以这里先采后清。
+  const left = KEY_DOWN('LEFT'), right = KEY_DOWN('RIGHT');
+  KEY_CONSUME('LEFT');
+  KEY_CONSUME('RIGHT');
+  let dir = 0;
+  if (left !== right) dir = left ? -1 : 1;   // 同时按左右则不移动
+
+  const t = nowMs();
+
+  if (dir !== 0) {
+    if (dir !== g_glide_dir) {         // 反向按键立刻刹车
+      g_glide_dir = 0;
+      g_glide_until = 0;
+    }
+    if (ENABLE_TAP_GLIDE && dir === g_tap_dir && t - g_tap_time <= TAP_GLIDE_WINDOW) {
+      g_glide_dir = dir;               // 连点成立：开始 / 续期滑行
+      g_glide_until = t + TAP_GLIDE_TIME;
+    }
+    g_tap_dir = dir;
+    g_tap_time = t;
+    pending_dir = dir;
+  } else if (ENABLE_TAP_GLIDE && g_glide_dir !== 0 && t < g_glide_until) {
+    pending_dir = g_glide_dir;         // 滑行中，没人按键也继续走
+  } else if (g_glide_dir !== 0) {
+    g_glide_dir = 0;
+    g_glide_until = 0;
+  }
+
+  // 2) 移动节拍：频率与原版一致（BOWL_MOVE_TIME_SPAN）
+  time_no_bowl_move += FLUSH_SPAN;
+  if (time_no_bowl_move < BOWL_MOVE_TIME_SPAN) return;
+  time_no_bowl_move = 0;
+  if (pending_dir === 0) return;
+
+  bowl_centre_pos += pending_dir;
+  pending_dir = 0;
+
+  const half = Math.floor(BOWL_WIDTH / 2);
+  if (bowl_centre_pos - half < 1) bowl_centre_pos = 1 + half;
+  if (bowl_centre_pos + half > IMG_W) bowl_centre_pos = IMG_W - half;
+}
+
+function add_bowl_width() {
+  if (BOWL_WIDTH + 2 <= MAX_BOWL_WIDTH) BOWL_WIDTH += 2;
+}
+
+/* ===================== 10. 难度与 boss 战 ===================== */
+function improve_difficulty() {
+  const LEVEL_SPAN = 20;
+  while ((level + 1) * LEVEL_SPAN <= score) {
+    level++;
+    if (BALL_MOVE_TIME_SPAN - FLUSH_SPAN >= MIN_MOVE_TIME_SPAN) BALL_MOVE_TIME_SPAN -= FLUSH_SPAN;
+    if (BALL_SUMMON_TIME_SPAN - (FLUSH_SPAN << 3) >= MIN_SUMMON_TIME_SPAN) BALL_SUMMON_TIME_SPAN -= FLUSH_SPAN << 3;
+    if (BOMB_MOVE_TIME_SPAN - FLUSH_SPAN >= MIN_MOVE_TIME_SPAN) BOMB_MOVE_TIME_SPAN -= FLUSH_SPAN;
+    if (BOMB_SUMMON_TIME_SPAN - (FLUSH_SPAN << 3) >= MIN_SUMMON_TIME_SPAN) BOMB_SUMMON_TIME_SPAN -= FLUSH_SPAN << 3;
+    if (COIN_MOVE_TIME_SPAN - FLUSH_SPAN >= MIN_MOVE_TIME_SPAN) COIN_MOVE_TIME_SPAN -= FLUSH_SPAN;
+    if (COIN_SUMMON_TIME_SPAN - (FLUSH_SPAN << 3) >= MIN_SUMMON_TIME_SPAN) COIN_SUMMON_TIME_SPAN -= FLUSH_SPAN << 3;
+    if (LONG_MOVE_TIME_SPAN - FLUSH_SPAN >= MIN_MOVE_TIME_SPAN) LONG_MOVE_TIME_SPAN -= FLUSH_SPAN;
+    if (LONG_SUMMON_TIME_SPAN - (FLUSH_SPAN << 3) >= MIN_SUMMON_TIME_SPAN) LONG_SUMMON_TIME_SPAN -= FLUSH_SPAN << 3;
+    if (BOWL_MOVE_TIME_SPAN - FLUSH_SPAN >= MIN_MOVE_TIME_SPAN) BOWL_MOVE_TIME_SPAN -= FLUSH_SPAN;
+  }
+}
+
+function start_boss_war() {
+  if ((boss_war_level + 1) * BOSS_WAR_SPAN <= score) {
+    boss_war_level++;
+    clear_entities();
+    summon_boss(true);
+    boss_active = true;
+  }
+}
+
+function end_boss_war() {
+  boss_active = false;
+}
+
+/* ===================== 11. 一帧的游戏逻辑 ===================== */
+function handle_game() {
+  let end_game = false;
+
+  if (!boss_active) {                  // 正常游戏阶段
+    let summoned = false;
+    let got = false;
+    got = summon_long(!summoned); summoned = summoned || got;
+    got = summon_coin(!summoned); summoned = summoned || got;
+    got = summon_ball(!summoned); summoned = summoned || got;
+    // 球、金币、加长器速度相同，同时生成会重叠，故不会同时生成
+    summon_bomb(true);                 // 炸弹速度更快，允许和其它实体同时生成
+    improve_difficulty();
+    start_boss_war();
+  } else {
+    move_boss();
+  }
+
+  move_bowl();
+  if (move_ball()) end_game = true;
+  if (move_bomb()) end_game = true;
+  move_coin();
+  move_long();
+
+  make_img();
+  return end_game;
+}
+
+/* ===================== 12. 局与局之间 ===================== */
+function init_value() {
+  clear_entities();
+  init_ball_value();
+  init_bomb_value();
+  init_coin_value();
+  init_long_value();
+  init_bowl_value();
+
+  score = 0;
+  level = 0;
+  boss_war_level = 0;      // 原版漏了这行，重开后 boss 战要 200 分才触发，这里修掉
+  boss_active = false;
+
+  read_highest_score();
+  init_img();
+}
+
+function start_game() {
+  game_started = true;
+  game_paused = false;
+  game_over = false;
+  first_play = false;
+  init_value();
+}
+
+function pause_game() {
+  game_paused = true;
+}
+
+function continue_game() {
+  game_paused = false;
+  for (const k in KEY) KEY[k].latch = false;   // 丢掉暂停期间的误触
+}
+
+function final_estimate(first_used) {
+  if (score > highest_score) highest_score = score;
+  if (first_used) write_highest_score();
+}
+
+/* 最高分：与 C++ 存档同格式（'BGHS' 魔数 + 与密钥异或），存在 localStorage */
+function read_highest_score() {
+  highest_score = 0;
+  try {
+    const raw = localStorage.getItem(SAVE_KEY);
+    if (raw && raw.slice(0, 4) === 'BGHS') {
+      const enc = Number(raw.slice(4)) >>> 0;
+      highest_score = (enc ^ CRYPTO_KEY) >>> 0;
+    }
+  } catch (e) { /* 隐私模式下不可用，忽略 */ }
+}
+
+function write_highest_score() {
+  try {
+    localStorage.setItem(SAVE_KEY, 'BGHS' + ((highest_score ^ CRYPTO_KEY) >>> 0));
+  } catch (e) { /* 同上 */ }
+}
+
+/* ===================== 13. 画面（字符场地） ===================== */
+const img = [];
+for (let i = 0; i < IMG_H + 10; i++) img.push(new Array(IMG_W + 10).fill(' '));
+
+function init_img() {
+  for (const row of img) row.fill(' ');
+
+  for (let i = 0; i <= IMG_W + 1; i++) {          // 上下边框
+    img[0][i] = '#';
+    img[IMG_H + 1][i] = '#';
+  }
+  for (let y = 1; y <= IMG_H; y++) {              // 左右边框
+    img[y][0] = '#';
+    img[y][IMG_W + 1] = '#';
+  }
+
+  const half = Math.floor(BOWL_WIDTH / 2);        // 画碗
+  for (let i = -half; i <= half; i++) img[IMG_H][bowl_centre_pos + i] = 'v';
+}
+
+function make_img() {
+  init_img();
+
+  for (const e of entities) {
+    if (!e.is_alive || e.y > IMG_H) continue;
+    let ch = '';
+    if (e.type === BALL_TYPE) ch = 'o';
+    else if (e.type === BOMB_TYPE) ch = '*';
+    else if (e.type === COIN_TYPE) ch = '$';
+    else if (e.type === LONG_TYPE) ch = '=';
+    else if (e.type === BOSS_TYPE) ch = '@';
+    if (ch) img[e.y][e.x] = ch;
+  }
+}
+
+const WIDE_RE = /[\u1100-\u115F\u2E80-\uA4CF\uAC00-\uD7A3\uF900-\uFAFF\uFE30-\uFE6F\uFF00-\uFF60\uFFE0-\uFFE6]/;
+const cellWidth = ch => (WIDE_RE.test(ch) ? 2 : 1);
+
+/* 在等宽字符行里按“显示宽度”覆盖文字：中文占 2 格，保证边框不错位 */
+function overlayAt(row, col, text) {
+  const cells = row.split('');
+  let i = col;
+  for (const ch of text) {
+    const w = cellWidth(ch);
+    if (i >= cells.length) break;
+    cells[i] = ch;
+    for (let k = 1; k < w; k++) if (i + k < cells.length) cells[i + k] = '';
+    i += w;
+  }
+  return cells.join('');
+}
+
+function fieldLines() {
+  const out = [];
+  for (let y = 0; y <= IMG_H + 1; y++) out.push(img[y].slice(0, IMG_W + 2).join(''));
+  return out;
+}
+
+function headerLine() {
+  if (!game_started && game_over) return `${VERSION} 游戏结束 得分：${score} 等级：${level}`;
+  if (game_started && game_paused) return `${VERSION} 游戏暂停 得分：${score} 等级：${level}`;
+  if (boss_active) return `${VERSION}  boss战 得分：${score}  等级：${level}`;
+  return `${VERSION}  得分：${score}  等级：${level}`;
+}
+
+function titleLines() {
+  return [`${VERSION}  按空格开始`].concat(fieldLines());
+}
+
+function gameOverLines() {
+  const lines = [headerLine()].concat(fieldLines());
+  const cx = Math.max(0, (IMG_W >> 1) - 8);
+  const bar = '------------';
+  lines[3] = overlayAt(lines[3], cx, bar);                       // 屏幕第 4 行 = 场地第 3 行
+  lines[4] = overlayAt(lines[4], cx, `得分：${score}`);
+  lines[5] = overlayAt(lines[5], cx, `最高分：${highest_score}`);
+  lines[6] = overlayAt(lines[6], cx, bar);
+  return lines;
+}
+
+function helpLines() {
+  return [
+    `===== ${VERSION} =====`,
+    '',
+    '[实体]',
+    `  o  球      +${BALL_SCORE} 分，漏接则本局结束`,
+    `  $  金币    +${COIN_SCORE} 分`,
+    `  =  加长器  碗宽 +2，最宽 ${MAX_BOWL_WIDTH} 格`,
+    '  *  炸弹    接到则本局结束',
+    '  @  boss    祝你好运',
+    '',
+    '[按钮]',
+    '  ← →       左右移动(可按住)',
+    '  空格      开始 / 暂停 / 继续',
+    '  I         本说明    K  返回',
+    '  ESC       结束本局并记分',
+    '',
+    '[boss战]',
+    `  得分每满 ${BOSS_WAR_SPAN} 触发一次`,
+    '  躲开炸弹，等 boss 离场',
+    '',
+    '  按 K 返回游戏'
+  ];
+}
+
+const screenEl = document.getElementById('screen');
+let lastText = null;
+
+function setScreen(lines) {
+  const txt = lines.join('\n');
+  if (txt !== lastText) {          // 只在不变化时跳过 DOM 写入
+    screenEl.textContent = txt;
+    lastText = txt;
+  }
+}
+
+function render() {
+  if (help_open) setScreen(helpLines());
+  else if (game_started) setScreen([headerLine()].concat(fieldLines()));
+  else if (game_over) setScreen(gameOverLines());
+  else setScreen(titleLines());
+}
+
+/* ===================== 14. 输入：按钮 + 物理键盘 ===================== */
+const KEY = {};
+['LEFT', 'RIGHT', 'SPACE', 'I', 'K', 'ESC'].forEach(k => { KEY[k] = { down: false, latch: false }; });
+let focusTaken = false;   // 页面被嵌在容器里时，把键盘焦点抢过来一次即可
+
+// 按下锁存：按一次置 1，被游戏逻辑消费后清 0；按住不放则持续为真
+function KEY_DOWN(k) { const s = KEY[k]; return !!s && (s.latch || s.down); }
+function KEY_CONSUME(k) { const s = KEY[k]; if (s) s.latch = false; }
+
+function press(k) { const s = KEY[k]; if (!s) return; s.down = true; s.latch = true; }
+function release(k) { const s = KEY[k]; if (s) s.down = false; }
+
+function bindInput() {
+  const btns = document.querySelectorAll('[data-key]');
+  for (const btn of btns) {
+    const k = btn.dataset.key;
+    const down = e => {
+      e.preventDefault();
+      if (!focusTaken) { focusTaken = true; try { window.focus(); } catch (err) {} }
+      btn.classList.add('on');
+      press(k);
+    };
+    const up = e => {
+      if (e) e.preventDefault();
+      btn.classList.remove('on');
+      release(k);
+    };
+    btn.addEventListener('pointerdown', down);
+    btn.addEventListener('pointerup', up);
+    btn.addEventListener('pointercancel', up);
+    btn.addEventListener('pointerleave', up);
+    btn.addEventListener('contextmenu', e => e.preventDefault());
+  }
+
+  if (!window.PointerEvent) {   // 极老浏览器退化到触摸/鼠标事件
+    for (const btn of btns) {
+      const k = btn.dataset.key;
+      btn.addEventListener('touchstart', e => { e.preventDefault(); press(k); }, { passive: false });
+      btn.addEventListener('touchend', e => { e.preventDefault(); release(k); }, { passive: false });
+      btn.addEventListener('mousedown', () => press(k));
+      btn.addEventListener('mouseup', () => release(k));
+    }
+  }
+
+  const mapKey = key => {
+    switch (key) {
+      case 'ArrowLeft': case 'a': case 'A': return 'LEFT';
+      case 'ArrowRight': case 'd': case 'D': return 'RIGHT';
+      case ' ': case 'Spacebar': return 'SPACE';
+      case 'i': case 'I': return 'I';
+      case 'k': case 'K': return 'K';
+      case 'Escape': return 'ESC';
+      default: return null;
+    }
+  };
+  addEventListener('keydown', e => {
+    const k = mapKey(e.key);
+    if (!k) return;
+    e.preventDefault();
+    press(k);
+  });
+  addEventListener('keyup', e => {
+    const k = mapKey(e.key);
+    if (k) release(k);
+  });
+
+  // 注意：这里不要再监听 blur / visibilitychange 去清按键。
+  // 页面被嵌在容器里时，一次触摸就可能让本页失焦，若在 blur 里清掉所有按键，
+  // 每次按下都会被立刻取消，表现为键盘(屏幕按键)整体失灵。
+}
+
+/* ===================== 15. 每一步的输入判定（对应 C++ 主循环） ===================== */
+let lastSpaceAt = 0;
+
+function handleInput() {
+  const t = nowMs();
+
+  if (help_open) {
+    if (KEY_DOWN('K') || KEY_DOWN('ESC') || KEY_DOWN('SPACE')) {
+      KEY_CONSUME('K'); KEY_CONSUME('ESC'); KEY_CONSUME('SPACE');
+      help_open = false;
+    }
+    return;
+  }
+
+  if (KEY_DOWN('SPACE')) {
+    if (t - lastSpaceAt >= 250) {          // 按住空格只算一次
+      lastSpaceAt = t;
+      KEY_CONSUME('SPACE');
+      if (!game_started) start_game();
+      else if (!game_paused) pause_game();
+      else continue_game();
+    } else {
+      KEY_CONSUME('SPACE');
+    }
+  }
+
+  if (KEY_DOWN('ESC')) {
+    KEY_CONSUME('ESC');
+    if (game_started) {                    // 结束本局，回到结算
+      game_started = false;
+      game_over = true;
+      first_play = false;
+      final_estimate(true);
+    }
+  }
+
+  if (KEY_DOWN('I')) {
+    KEY_CONSUME('I');
+    help_open = true;
+  }
+}
+
+function step() {
+  handleInput();
+  if (help_open) {                         // 说明页会冻住游戏，和原版一致
+    KEY_CONSUME('LEFT'); KEY_CONSUME('RIGHT');
+    return;
+  }
+
+  if (game_started && !game_paused) {
+    game_over = handle_game();
+  } else {
+    KEY_CONSUME('LEFT'); KEY_CONSUME('RIGHT');   // 没在跑游戏，别让方向锁存攒着
+  }
+  if (game_over && game_started) {
+    game_started = false;
+    final_estimate(true);
+  }
+}
+
+/* ===================== 16. 字号自适应：整块字符屏塞进可用区域 ===================== */
+const COLS = IMG_W + 2;          // 37 列
+const ROWS = IMG_H + 3;          // 27 行场地 + 1 行顶栏
+// 一个字符格的高:宽 = 2:1，和终端字体(8x16)一致；
+// 之前行高按 1.05 倍字号算，格子偏扁，整个场地看起来比原版宽、比原版矮。
+const CELL_ASPECT = 2;
+
+function fitFont() {
+  const box = screenEl.parentElement.getBoundingClientRect();
+  if (!box.width || !box.height) return;
+
+  const cs = getComputedStyle(screenEl);
+  const probe = document.createElement('canvas').getContext('2d');
+  const base = 100;
+  probe.font = `${base}px ${cs.fontFamily}`;
+  const charRatio = probe.measureText('M').width / base;   // 单字符宽度 / 字号
+
+  const lh = charRatio * CELL_ASPECT;        // 行高 = 2 倍字符宽
+  const byW = (box.width - 6) / (charRatio * COLS);
+  const byH = (box.height - 6) / (lh * ROWS);
+  let fs = Math.min(byW, byH);
+  fs = Math.max(6, Math.min(fs, 72));
+  screenEl.style.lineHeight = lh.toFixed(4);
+  screenEl.style.fontSize = fs.toFixed(2) + 'px';
+}
+
+function bindResize() {
+  const refit = () => { fitFont(); };
+  addEventListener('resize', refit);
+  addEventListener('orientationchange', () => setTimeout(refit, 120));
+  if (window.visualViewport) window.visualViewport.addEventListener('resize', refit);
+  if (document.fonts && document.fonts.ready) document.fonts.ready.then(refit);
+}
+
+/* ===================== 17. 主循环：固定 25ms 逻辑步 ===================== */
+let acc = 0, lastT = 0, lastFit = 0;
+
+function loop(t) {
+  if (!lastT) lastT = t;
+  let dt = t - lastT;
+  lastT = t;
+  if (dt > 200) dt = 200;                 // 切到后台再回来不追帧
+
+  acc += dt;
+  let guard = 0;
+  while (acc >= FLUSH_SPAN && guard < 8) {
+    acc -= FLUSH_SPAN;
+    step();
+    guard++;
+  }
+  if (acc > FLUSH_SPAN) acc = 0;
+
+  render();
+  requestAnimationFrame(loop);
+}
+
+/* ===================== 18. 启动 ===================== */
+function init() {
+  bindInput();
+  bindResize();
+  first_play = true;
+  init_value();
+  fitFont();
+  render();
+  requestAnimationFrame(loop);
+}
+
+if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init);
+else init();
+</script>
+</div>
+</body>
+</html>
